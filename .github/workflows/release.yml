@@ -1,0 +1,28 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and test
+        shell: pwsh
+        env:
+          PORTICO_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          Copy-Item target/release/portico.exe Portico.exe
+          Copy-Item target/release/portico.exe Portico-Setup.exe
+          Get-FileHash Portico.exe,Portico-Setup.exe | Format-Table -AutoSize | Out-String | Set-Content SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Portico.exe
+            Portico-Setup.exe
+            SHA256SUMS.txt

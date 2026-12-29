@@ -1,0 +1,28 @@
+# Portico
+
+Portico installs and updates portable Windows applications from GitHub Releases. It is written in Rust and has a desktop interface inspired by Material 3 Expressive.
+
+## Install
+
+Download [Portico-Setup.exe](https://github.com/Daniell2019UKR/Portico/releases/latest/download/Portico-Setup.exe) for Windows x64 and run it. Setup installs for your Windows account, adds a Start menu shortcut and registers Portico in Installed apps.
+
+1. Paste a public GitHub repository or release link in the Library.
+2. Choose a portable ZIP archive or standalone EXE. Portico suggests a Windows package and identifies a launch executable inside ZIP archives.
+3. Launch the app from Portico or the Start menu. Manage updates and removal from Portico.
+
+Portico checks GitHub at startup if its last check was over six hours ago, then every six hours while the window is open. Automatic updates are enabled for Portico. Managed apps can opt in individually. If an upstream release changes its naming scheme, select the new file manually. GitHub API rate limits apply.
+
+Managed packages are installed side by side per release. If a portable app saves settings beside its executable, its previous version's settings remain in that version's folder. The Open folder action shows the current installation. Removing an app deletes all versions installed by Portico.
+
+## Build and release
+
+Use stable Rust, Microsoft C++ Build Tools and a Windows SDK.
+
+```powershell
+cargo test --locked
+$env:PORTICO_UPDATE_REPO = 'Daniell2019UKR/Portico'
+cargo build --release --locked
+Copy-Item target/release/portico.exe Portico-Setup.exe
+```
+
+Set PORTICO_UPDATE_REPO to your own GitHub repository when distributing a fork. The release workflow builds and publishes Portico.exe and Portico-Setup.exe from each version tag. Update Cargo.toml and Cargo.lock before pushing a matching tag. Portico verifies the SHA-256 digest supplied by GitHub before replacing its executable. The Windows binaries are unsigned.

@@ -1,0 +1,372 @@
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek};
+use std::{fs, io, path::{Path, PathBuf}, process::Command, time::Duration};
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Asset { pub name: String, pub browser_download_url: String, pub size: u64, #[serde(default)] pub digest: Option<String> }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Release { pub tag_name: String, pub assets: Vec<Asset> }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct App {
+    pub repo: String, pub tag: String, pub asset: String, pub launch: PathBuf,
+    pub automatic: bool,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct State {
+    pub apps: Vec<App>, pub auto_update: bool, pub self_repo: String,
+    pub last_check: u64,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            apps: Vec::new(),
+            auto_update: true,
+            self_repo: option_env!("PORTICO_UPDATE_REPO").unwrap_or("").into(),
+            last_check: 0,
+        }
+    }
+}
+pub fn base() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Portico")
+}
+pub fn lock() -> Result<fs::File> {
+    fs::create_dir_all(base())?;
+    let file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(base().join("portico.lock"))?;
+    file.try_lock().map_err(|_| "Another Portico window or installer is running. Close it and try again.")?;
+    Ok(file)
+}
+pub fn load() -> Result<State> {
+    let path = base().join("library.json");
+    match fs::read(path) {
+        Ok(data) => Ok(serde_json::from_slice(&data)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+pub fn save(state: &State) -> Result<()> {
+    fs::create_dir_all(base())?;
+    let tmp = base().join("library.json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(state)?)?;
+    fs::rename(tmp, base().join("library.json"))?;
+    Ok(())
+}
+pub fn repo(input: &str) -> Result<String> {
+    let input = input.trim().trim_end_matches('/');
+    let raw = input.strip_prefix("https://github.com/").unwrap_or(input);
+    let mut parts = raw.split('/');
+    let owner = parts.next().unwrap_or("");
+    let name = parts.next().unwrap_or("").trim_end_matches(".git");
+    let valid = |s: &str| !s.is_empty() && s != "." && s != ".." && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    if !valid(owner) || !valid(name) { return Err("Use a GitHub repository link (owner/repository).".into()); }
+    Ok(format!("{owner}/{name}"))
+}
+pub fn client() -> Result<Client> {
+    Ok(Client::builder().user_agent(concat!("Portico/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(180)).build()?)
+}
+pub fn release(repo: &str) -> Result<Release> {
+    let repo = self::repo(repo)?;
+    Ok(client()?.get(format!("https://api.github.com/repos/{repo}/releases/latest")).header("Accept","application/vnd.github+json").send()?.error_for_status()?.json()?)
+}
+fn score(name: &str) -> i32 {
+    let s = name.to_ascii_lowercase();
+    if !(s.ends_with(".zip") || s.ends_with(".exe")) || ["linux","darwin","macos","osx","android","source","debug","symbols","setup","installer","install.exe","arm64","aarch64","linux64"].iter().any(|x| s.contains(x)) { return -1; }
+    if s.contains("x86") && !s.contains("x86_64") && !s.contains("x86-64") { return 0; }
+    let mut score = 1;
+    if s.contains("portable") { score += 20; }
+    if s.contains("win") { score += 10; }
+    if ["x64","amd64","x86_64","x86-64"].iter().any(|x|s.contains(x)) { score += 5; }
+    if s.ends_with(".zip") { score += 2; }
+    score
+}
+pub fn candidates(release: &Release) -> Vec<Asset> {
+    let mut result: Vec<_> = release.assets.iter().filter(|a| score(&a.name) >= 0).cloned().collect();
+    result.sort_by_key(|a| std::cmp::Reverse(score(&a.name)));
+    result
+}
+fn pattern(name: &str) -> String {
+    { let mut result = String::new(); let mut digit = false; for c in name.to_ascii_lowercase().chars() { if c.is_ascii_digit() { if !digit { result.push('#'); } digit = true; } else { result.push(c); digit = false; } } result }
+}
+pub fn matching(app: &App, rel: &Release) -> Result<Asset> {
+    let mut candidates = candidates(rel);
+    if let Some(index) = candidates.iter().position(|asset| asset.name.eq_ignore_ascii_case(&app.asset)) {
+        return Ok(candidates.swap_remove(index));
+    }
+    let wanted = pattern(&app.asset);
+    let mut matches = candidates.into_iter().filter(|asset| pattern(&asset.name) == wanted);
+    match (matches.next(), matches.next()) {
+        (Some(asset), None) => Ok(asset),
+        _ => Err("Release asset changed. Select the new file manually.".into()),
+    }
+}
+fn slug(repo: &str) -> String { repo.to_ascii_lowercase().replace('/', "!") }
+fn safe_filename(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) ||
+        ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(prefix).is_some_and(|suffix| matches!(suffix, "0"|"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"))) {
+        return false;
+    }
+    !name.is_empty() && name != "." && name != ".." && !name.ends_with(['.', ' ']) &&
+    !name.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
+}
+fn download(asset: &Asset, target: &Path) -> Result<()> {
+    if !asset.browser_download_url.starts_with("https://github.com/") { return Err("Unexpected release download URL".into()); }
+    const MAX_DOWNLOAD: u64 = 2 * 1024 * 1024 * 1024;
+    if asset.size == 0 || asset.size > MAX_DOWNLOAD { return Err("Unsupported download size".into()); }
+    let response = client()?.get(&asset.browser_download_url).send()?.error_for_status()?;
+    let mut response = io::Read::take(response, asset.size + 1);
+    let mut file = fs::File::create(target)?;
+    let bytes = io::copy(&mut response, &mut file)?;
+    if asset.size != 0 && bytes != asset.size { return Err("Incomplete download".into()); }
+    file.sync_all()?;
+    drop(file);
+    if let Some(expected) = &asset.digest {
+        let mut digest = Sha256::new();
+        io::copy(&mut fs::File::open(target)?, &mut digest)?;
+        if !expected.eq_ignore_ascii_case(&format!("sha256:{:x}", digest.finalize())) {
+            return Err("Downloaded file does not match the GitHub release checksum.".into());
+        }
+    }
+    Ok(())
+}
+fn extract(zip: &Path, dir: &Path) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(fs::File::open(zip)?)?;
+    if archive.len() > 50_000 { return Err("ZIP has too many entries".into()); }
+    let mut expanded = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        expanded = expanded.checked_add(entry.size()).ok_or("ZIP is too large")?;
+        if expanded > 8 * 1024 * 1024 * 1024 { return Err("ZIP is too large".into()); }
+        let path = entry.enclosed_name().ok_or("Unsafe ZIP path")?.to_owned();
+        if path.components().any(|p| !safe_filename(&p.as_os_str().to_string_lossy())) { return Err("Unsafe ZIP filename".into()); }
+        if entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) { return Err("ZIP contains a symbolic link".into()); }
+        let dest = dir.join(path);
+        if entry.is_dir() { fs::create_dir_all(&dest)?; }
+        else { if let Some(parent) = dest.parent() { fs::create_dir_all(parent)?; } let expected = entry.size();
+            let mut limited = io::Read::take(entry, expected + 1);
+            if io::copy(&mut limited, &mut fs::File::create_new(dest)?)? != expected { return Err("ZIP entry has an unexpected size".into()); } }
+    }
+    Ok(())
+}
+fn is_windows_exe(path: &Path) -> bool {
+    (|| -> io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let mut dos = [0; 64];
+        file.read_exact(&mut dos)?;
+        if &dos[..2] != b"MZ" { return Ok(false); }
+        let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap());
+        file.seek(io::SeekFrom::Start(u64::from(offset)))?;
+        let mut header = [0; 24];
+        file.read_exact(&mut header)?;
+        let machine = u16::from_le_bytes([header[4], header[5]]);
+        let flags = u16::from_le_bytes([header[22], header[23]]);
+        Ok(&header[..4] == b"PE\0\0" && matches!(machine, 0x8664 | 0x014c) && flags & 0x2002 == 0x0002)
+    })().unwrap_or(false)
+}
+fn executables(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() { executables(&entry.path(), found)?; }
+        else if entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && is_windows_exe(&entry.path()) { found.push(entry.path()); }
+    }
+    Ok(())
+}
+fn choose_exe(dir: &Path, repo: &str, previous: Option<&Path>) -> Result<PathBuf> {
+    let mut found = Vec::new();
+    executables(dir, &mut found)?;
+    let normalize = |s: &str| s.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
+    let name = normalize(repo.split('/').last().unwrap_or(repo));
+    found.sort_by_key(|p| {
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+        let n = normalize(&stem);
+        let same = previous.and_then(Path::file_name).is_some_and(|old| old.eq_ignore_ascii_case(p.file_name().unwrap_or_default()));
+        let utility = ["uninstall","update","crash","helper","setup","install","redist","webview","service"].iter().any(|x| n.contains(x));
+        (if same {0} else if n == name {1} else if !utility && n.contains(&name) {2} else if !utility {3} else {4}, p.components().count())
+    });
+    found.into_iter().next().ok_or_else(|| "No executable found in the archive".into())
+}
+fn script(code: &str, vars: &[(&str, &std::ffi::OsStr)]) -> Result<()> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile","-NonInteractive","-Command",code]);
+    for (k,v) in vars { cmd.env(k,v); }
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+    let result = cmd.output()?;
+    if !result.status.success() { return Err(String::from_utf8_lossy(&result.stderr).into_owned().into()); }
+    Ok(())
+}
+fn shortcut(name: &str, exe: &Path) -> Result<()> {
+    script(r#"$ErrorActionPreference='Stop'; $dir=Join-Path ([Environment]::GetFolderPath('Programs')) 'Portico'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $dir ($env:PORTICO_NAME+'.lnk'))); $s.TargetPath=$env:PORTICO_EXE; $s.WorkingDirectory=Split-Path $env:PORTICO_EXE; $s.Save()"#, &[("PORTICO_NAME",name.as_ref()),("PORTICO_EXE",exe.as_os_str())])
+}
+fn remove_shortcut(name: &str) -> Result<()> {
+    script(r#"$ErrorActionPreference='Stop'; $p=Join-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'Portico') ($env:PORTICO_NAME+'.lnk'); for($attempt=0;$attempt -lt 12;$attempt++){ if(!(Test-Path -LiteralPath $p)){break}; try {Remove-Item -LiteralPath $p -Force -ErrorAction Stop; break} catch {if($attempt -eq 11){throw}; Start-Sleep -Milliseconds 250} }"#, &[("PORTICO_NAME",name.as_ref())])
+}
+pub fn install(repo: &str, rel: &Release, asset: &Asset, old: Option<&App>) -> Result<App> {
+    let repository = self::repo(repo)?;
+    let repo = repository.as_str();
+    if !safe_filename(&asset.name) { return Err("Invalid asset filename".into()); }
+    let parent = base().join("apps").join(slug(repo));
+    fs::create_dir_all(&parent)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+    let version = parent.join(format!("release-{stamp}"));
+    fs::create_dir(&version)?;
+    let result = (|| {
+        let payload = version.join(&asset.name);
+        download(asset,&payload)?;
+        if asset.name.to_ascii_lowercase().ends_with(".zip") {
+            extract(&payload, &version)?;
+            fs::remove_file(&payload)?;
+        }
+        let launch = choose_exe(&version, repo, old.map(|a|a.launch.as_path()))?;
+        shortcut(&slug(repo),&launch)?;
+        if let Err(error) = register_app(repo,&rel.tag_name,&launch) {
+            if let Some(app) = old {
+                let _ = shortcut(&slug(repo),&app.launch);
+                let _ = register_app(repo,&app.tag,&app.launch);
+            } else {
+                let _ = remove_shortcut(&slug(repo));
+            }
+            return Err(error);
+        }
+        Ok(App { repo:repo.into(), tag:rel.tag_name.clone(), asset:asset.name.clone(), launch, automatic:old.is_some_and(|a|a.automatic) })
+    })();
+    if result.is_err() { let _ = fs::remove_dir_all(&version); }
+    result
+}
+fn register_app(repo: &str, tag: &str, exe: &Path) -> Result<()> {
+    let manager = std::env::current_exe()?;
+    let key = format!("Portico_{}",slug(repo));
+    script(r#"$ErrorActionPreference='Stop'; $r=Join-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' $env:PORTICO_KEY; New-Item -Path $r -Force | Out-Null; New-ItemProperty $r DisplayName -Value $env:PORTICO_NAME -Force | Out-Null; New-ItemProperty $r DisplayVersion -Value $env:PORTICO_VERSION -Force | Out-Null; New-ItemProperty $r DisplayIcon -Value $env:PORTICO_EXE -Force | Out-Null; New-ItemProperty $r UninstallString -Value ('"'+$env:PORTICO_MANAGER+'" --remove-app "'+$env:PORTICO_REPO+'"') -Force | Out-Null"#,
+        &[("PORTICO_KEY",key.as_ref()),("PORTICO_NAME",repo.split('/').last().unwrap_or(repo).as_ref()),("PORTICO_REPO",repo.as_ref()),("PORTICO_VERSION",tag.as_ref()),("PORTICO_EXE",exe.as_os_str()),("PORTICO_MANAGER",manager.as_os_str())])
+}
+pub fn remove_registered(input: &str) -> Result<()> {
+    let _lock = lock()?;
+    let repo = repo(input)?;
+    let mut state = load()?;
+    let app = state.apps.iter().find(|a|a.repo.eq_ignore_ascii_case(&repo)).cloned().ok_or("Application is not registered")?;
+    remove(&app)?;
+    state.apps.retain(|a|a.repo != app.repo);
+    save(&state)
+}
+pub fn launch(app: &App) -> Result<()> {
+    Command::new(&app.launch).current_dir(app.launch.parent().ok_or("Invalid launch path")?).spawn()?;
+    Ok(())
+}
+pub fn remove(app: &App) -> Result<()> {
+    let checked_repo = repo(&app.repo)?;
+    let tree = base().join("apps").join(slug(&checked_repo));
+    if tree.exists() { fs::remove_dir_all(tree)?; }
+    remove_shortcut(&slug(&app.repo))?;
+    script(r#"$ErrorActionPreference='Stop'; $r=Join-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' $env:PORTICO_KEY; if(Test-Path $r){Remove-Item $r -Force}"#, &[("PORTICO_KEY",format!("Portico_{}",slug(&app.repo)).as_ref())])?;
+    Ok(())
+}
+pub fn open_folder(app: &App) -> Result<()> {
+    Command::new("explorer.exe").arg(app.launch.parent().ok_or("Invalid path")?).spawn()?;
+    Ok(())
+}
+pub fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() }
+pub fn manager_exe() -> PathBuf { base().join("Portico.exe") }
+pub fn install_manager() -> Result<()> {
+    let lock = lock()?;
+    let target = manager_exe();
+    if std::env::current_exe()? != target { fs::copy(std::env::current_exe()?, &target)?; }
+    shortcut("Portico",&target)?;
+    register_manager(&target)?;
+    drop(lock);
+    Command::new(target).spawn()?;
+    Ok(())
+}
+pub fn register_manager(target: &Path) -> Result<()> {
+    script(r#"$ErrorActionPreference='Stop'; $r='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Portico'; New-Item -Path $r -Force | Out-Null; New-ItemProperty $r DisplayName -Value 'Portico' -Force | Out-Null; New-ItemProperty $r DisplayVersion -Value $env:PORTICO_VERSION -Force | Out-Null; New-ItemProperty $r DisplayIcon -Value $env:PORTICO_EXE -Force | Out-Null; New-ItemProperty $r UninstallString -Value ('"'+$env:PORTICO_EXE+'" --uninstall') -Force | Out-Null"#,
+        &[("PORTICO_EXE", target.as_os_str()), ("PORTICO_VERSION",env!("CARGO_PKG_VERSION").as_ref())])
+}
+pub fn uninstall_manager() -> Result<()> {
+    let _lock = lock()?;
+    if !load()?.apps.is_empty() { return Err("Remove managed applications in Portico before uninstalling the manager.".into()); }
+    remove_shortcut("Portico")?;
+    script(r#"$ErrorActionPreference='Stop'; Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Portico' -ErrorAction SilentlyContinue; Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 3; Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA ''Portico\Portico.exe'') -Force'"#, &[])?;
+    Ok(())
+}
+pub fn self_release(input: &str) -> Result<Option<(Release,Asset)>> {
+    if input.trim().is_empty() { return Ok(None); }
+    let rel = release(&repo(input)?)?;
+    let version = semver::Version::parse(rel.tag_name.trim_start_matches('v'))?;
+    if version <= semver::Version::parse(env!("CARGO_PKG_VERSION"))? { return Ok(None); }
+    let asset = rel.assets.iter().find(|a| a.name == "Portico.exe").cloned().ok_or("Release has no Portico.exe")?;
+    Ok(Some((rel,asset)))
+}
+pub fn update_self(asset: &Asset) -> Result<()> {
+    let target = std::env::current_exe()?;
+    if target != manager_exe() { return Err("Install Portico with Portico-Setup.exe before updating.".into()); }
+    let dir = base().join("self-update").join(format!("{}-{}", now(), std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let payload = dir.join("Portico.new.exe");
+    if asset.digest.is_none() { return Err("The Portico release does not provide a SHA-256 checksum.".into()); }
+    download(asset,&payload)?;
+    if !is_windows_exe(&payload) { return Err("The Portico update is not a Windows executable.".into()); }
+    let helper = dir.join("Portico.replacer.exe");
+    fs::copy(&target,&helper)?;
+    Command::new(helper).arg("--replace-self").arg(target).arg(payload).spawn()?;
+    Ok(())
+}
+pub fn replace_self(args: &[String]) -> Result<()> {
+    let target = PathBuf::from(args.get(2).ok_or("Missing update target")?);
+    let payload = PathBuf::from(args.get(3).ok_or("Missing update payload")?);
+    if target != manager_exe() || payload.file_name().and_then(|name| name.to_str()) != Some("Portico.new.exe") || payload.parent().and_then(Path::parent) != Some(base().join("self-update").as_path()) { return Err("Invalid update location".into()); }
+    let backup = payload.with_file_name("Portico.previous.exe");
+    for _ in 0..40 {
+        if fs::rename(&target,&backup).is_ok() {
+            if let Err(e) = fs::rename(&payload,&target) { let _ = fs::rename(&backup,&target); return Err(e.into()); }
+            if let Err(e) = Command::new(&target).arg("--updated").spawn() {
+                fs::rename(&target,&payload)?;
+                fs::rename(&backup,&target)?;
+                return Err(e.into());
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err("Close Portico before updating.".into())
+}
+pub fn message(text: &str) {
+    let _ = script(r#"Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show($env:PORTICO_MESSAGE, 'Portico') | Out-Null"#,&[("PORTICO_MESSAGE", text.as_ref())]);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn windows_names_and_asset_versions() {
+        assert!(!safe_filename("NUL.txt"));
+        assert!(!safe_filename("COM1.exe"));
+        assert!(!safe_filename("x:stream"));
+        assert!(safe_filename("Sonor.exe"));
+        assert_eq!(pattern("Sonor-1.0.9-win-x64-portable.zip"), pattern("Sonor-1.0.12-win-x64-portable.zip"));
+    }
+    #[test] fn github_urls() { assert_eq!(repo("https://github.com/mauneven/sonor/releases/latest").unwrap(),"mauneven/sonor"); assert!(repo("https://evil.example/a/b").is_err()); }
+    #[test] fn prioritize_portable() { assert!(score("Sonor-1.0-win-x64-portable.zip") > score("Sonor.exe")); assert_eq!(score("Sonor-Setup.exe"),-1); assert_eq!(score("Sonor-linux.zip"),-1); }
+    #[test]
+    #[ignore = "downloads a real GitHub release and briefly creates a Windows shortcut and uninstall entry"]
+    fn sonor_live_smoke() -> Result<()> {
+        if std::env::var_os("PORTICO_LIVE_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return Err("Use an isolated LOCALAPPDATA and set PORTICO_LIVE_TEST=1.".into());
+        }
+        let release = release("mauneven/sonor")?;
+        let asset = candidates(&release).into_iter().next().ok_or("No Sonor portable asset")?;
+        assert!(asset.name.ends_with("-portable.zip"));
+        assert!(asset.digest.is_some());
+        let mut state = load()?;
+        let app = install("Portico-Smoke-Test/Sonor", &release, &asset, None)?;
+        assert!(app.launch.ends_with("Sonor.exe"));
+        assert!(app.launch.is_file());
+        state.apps.push(app.clone());
+        save(&state)?;
+        assert_eq!(load()?.apps[0].tag, release.tag_name);
+        remove(&app)?;
+        state.apps.clear();
+        save(&state)?;
+        assert!(!app.launch.exists());
+        Ok(())
+    }
+
+}

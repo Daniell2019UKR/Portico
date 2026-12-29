@@ -12,6 +12,8 @@ Download [Portico-Setup.exe](https://github.com/Daniell2019UKR/Portico/releases/
 
 To install a package already on your computer, use **Выбрать EXE или ZIP** or **Выбрать папку** in the Library. Choose the launch executable and confirm the application name. Portico copies the selected package into its library and adds the usual Start menu and Windows uninstall entries. Local packages work without GitHub.
 
+To update a local installation from GitHub, open **Ещё → Привязать GitHub…** on its Library card. Enter the public repository or release URL, enter the installed release tag if known, and choose the corresponding Windows portable asset. With an empty tag, the first check offers or installs the latest release. Linking enables per-app automatic updates, which follow the global update setting. Use **Изменить источник GitHub…** to choose a different asset if its naming scheme changes.
+
 Portico checks GitHub at startup if a check is due, then every six hours, including while it runs in the Windows notification area. Closing the window sends Portico to the tray. Use the tray icon to reopen it, check for updates, or quit. In **Настройки → Запуск Windows**, enable **Запускать Portico при входе в Windows** to start in the tray when you sign in. This setting is off by default.
 
 Automatic updates are enabled for Portico. Managed apps can opt in individually. If an upstream release changes its naming scheme, select the new file manually. GitHub API rate limits apply.

@@ -51,6 +51,36 @@ impl App {
         )
     }
 
+    pub fn has_update(&self, release: &Release) -> bool {
+        if release.tag_name == self.tag {
+            return false;
+        }
+        if self.local.is_some() {
+            if let (Ok(latest), Ok(installed)) = (
+                semver::Version::parse(release.tag_name.trim_start_matches('v')),
+                semver::Version::parse(self.tag.trim_start_matches('v')),
+            ) {
+                return latest.cmp_precedence(&installed).is_gt();
+            }
+        }
+        true
+    }
+
+    fn folder_key(&self) -> Result<String> {
+        if let Some(local) = &self.local {
+            let digits = local
+                .id
+                .strip_prefix("local-")
+                .ok_or("Недопустимый идентификатор программы.")?;
+            if digits.len() != 32 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("Недопустимый идентификатор программы.".into());
+            }
+            Ok(local.id.clone())
+        } else {
+            Ok(slug(&repo(&self.repo)?))
+        }
+    }
+
     fn shortcut_name(&self) -> String {
         match &self.local {
             Some(local) => {
@@ -628,6 +658,35 @@ pub fn install_local(
     import.committed = true;
     Ok(app)
 }
+
+pub fn link_local(
+    state: &mut State,
+    id: &str,
+    repository: &str,
+    installed_tag: &str,
+    asset: &Asset,
+) -> Result<()> {
+    let repository = repo(repository)?;
+    if score(&asset.name) < 0 || !safe_filename(&asset.name) {
+        return Err("Выберите portable-пакет для Windows.".into());
+    }
+    let index = state
+        .apps
+        .iter()
+        .position(|app| app.id() == id && app.local.is_some())
+        .ok_or("Локальная программа отсутствует в библиотеке.")?;
+    let old = state.apps[index].clone();
+    let app = &mut state.apps[index];
+    app.automatic = app.repo.is_empty() || app.automatic;
+    app.repo = repository;
+    app.tag = installed_tag.trim().into();
+    app.asset = asset.name.clone();
+    if let Err(error) = save(state) {
+        state.apps[index] = old;
+        return Err(error);
+    }
+    Ok(())
+}
 fn script(code: &str, vars: &[(&str, &std::ffi::OsStr)]) -> Result<()> {
     let mut cmd = Command::new("powershell.exe");
     let code = format!("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); {code}");
@@ -661,13 +720,24 @@ fn remove_shortcut(name: &str) -> Result<()> {
         &[("PORTICO_NAME", name.as_ref())],
     )
 }
-pub fn install(repo: &str, rel: &Release, asset: &Asset, old: Option<&App>) -> Result<App> {
+pub fn install(
+    repo: &str,
+    rel: &Release,
+    asset: &Asset,
+    state: &mut State,
+    existing: Option<usize>,
+) -> Result<App> {
     let repository = self::repo(repo)?;
     let repo = repository.as_str();
     if !safe_filename(&asset.name) {
         return Err("Недопустимое имя пакета".into());
     }
-    let parent = base().join("apps").join(slug(repo));
+    let old = existing.map(|index| state.apps[index].clone());
+    let key = match &old {
+        Some(app) => app.folder_key()?,
+        None => slug(repo),
+    };
+    let parent = base().join("apps").join(key);
     fs::create_dir_all(&parent)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -681,18 +751,35 @@ pub fn install(repo: &str, rel: &Release, asset: &Asset, old: Option<&App>) -> R
             extract(&payload, &version, None)?;
             fs::remove_file(&payload)?;
         }
-        let launch = choose_exe(&version, repo, old.map(|a| a.launch.as_path()))?;
+        let launch = choose_exe(&version, repo, old.as_ref().map(|a| a.launch.as_path()))?;
         let app = App {
             repo: repo.into(),
             tag: rel.tag_name.clone(),
             asset: asset.name.clone(),
             launch,
-            automatic: old.is_some_and(|a| a.automatic),
-            local: None,
+            automatic: old.as_ref().is_some_and(|a| a.automatic),
+            local: old.as_ref().and_then(|a| a.local.clone()),
         };
-        shortcut(&app.shortcut_name(), &app.launch)?;
-        if let Err(error) = register_app(&app) {
-            if let Some(old) = old {
+        let commit = (|| {
+            shortcut(&app.shortcut_name(), &app.launch)?;
+            register_app(&app)?;
+            if let Some(index) = existing {
+                state.apps[index] = app.clone();
+            } else {
+                state.apps.push(app.clone());
+            }
+            if let Err(error) = save(state) {
+                if let (Some(index), Some(old)) = (existing, &old) {
+                    state.apps[index] = old.clone();
+                } else {
+                    state.apps.pop();
+                }
+                return Err(error);
+            }
+            Ok(())
+        })();
+        if let Err(error) = commit {
+            if let Some(old) = &old {
                 let _ = shortcut(&old.shortcut_name(), &old.launch);
                 let _ = register_app(old);
             } else {
@@ -742,19 +829,7 @@ pub fn launch(app: &App) -> Result<()> {
     Ok(())
 }
 pub fn remove(app: &App) -> Result<()> {
-    let key = if let Some(local) = &app.local {
-        let digits = local
-            .id
-            .strip_prefix("local-")
-            .ok_or("Недопустимый идентификатор программы.")?;
-        if digits.len() != 32 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("Недопустимый идентификатор программы.".into());
-        }
-        local.id.clone()
-    } else {
-        slug(&repo(&app.repo)?)
-    };
-    let tree = base().join("apps").join(key);
+    let tree = base().join("apps").join(app.folder_key()?);
     if tree.exists() {
         fs::remove_dir_all(tree)?;
     }
@@ -954,6 +1029,25 @@ mod tests {
         assert!(!valid_local_name("NUL"));
     }
     #[test]
+    fn linked_local_release_respects_installed_version_and_selected_asset() -> Result<()> {
+        let mut app: App = serde_json::from_str(
+            r#"{"repo":"author/program","tag":"v1.2.3","asset":"program-1.2.3-portable.zip","launch":"program.exe","automatic":true,"local":{"id":"local-00000000000000000000000000000001","name":"My program"}}"#,
+        )?;
+        let mut release: Release = serde_json::from_str(
+            r#"{"tag_name":"v1.2.2","assets":[{"name":"program-1.2.4-portable.zip","browser_download_url":"","size":10},{"name":"program-1.2.4-portable.exe","browser_download_url":"","size":10}]}"#,
+        )?;
+        assert!(!app.has_update(&release));
+        release.tag_name = "v1.2.3".into();
+        assert!(!app.has_update(&release));
+        release.tag_name = "v1.2.4".into();
+        assert!(app.has_update(&release));
+        assert_eq!(matching(&app, &release)?.name, "program-1.2.4-portable.zip");
+        assert_eq!(app.folder_key()?, "local-00000000000000000000000000000001");
+        app.tag.clear();
+        assert!(app.has_update(&release));
+        Ok(())
+    }
+    #[test]
     fn windows_startup_quotes_the_install_path() {
         assert_eq!(
             startup_command(Path::new(r"C:\Users\Test User\Portico\Portico.exe")),
@@ -999,12 +1093,42 @@ mod tests {
         assert!(asset.name.ends_with("-portable.zip"));
         assert!(asset.digest.is_some());
         let mut state = load()?;
-        let app = install("Portico-Smoke-Test/Sonor", &release, &asset, None)?;
+        let app = install(
+            "Portico-Smoke-Test/Sonor",
+            &release,
+            &asset,
+            &mut state,
+            None,
+        )?;
         assert!(app.launch.ends_with("Sonor.exe"));
         assert!(app.launch.is_file());
-        state.apps.push(app.clone());
-        save(&state)?;
         assert_eq!(load()?.apps[0].tag, release.tag_name);
+        let import = prepare_local(&app.launch)?;
+        let local = install_local(
+            import,
+            0,
+            "Portico linked Sonor smoke test".into(),
+            &mut state,
+        )?;
+        link_local(&mut state, local.id(), "mauneven/sonor", "", &asset)?;
+        state = load()?;
+        let linked = state.apps[1].clone();
+        assert!(linked.has_update(&release));
+        assert!(linked.automatic);
+        let selected = matching(&linked, &release)?;
+        let updated = install(&linked.repo, &release, &selected, &mut state, Some(1))?;
+        assert_eq!(updated.id(), local.id());
+        assert_eq!(updated.name(), local.name());
+        assert_eq!(updated.shortcut_name(), local.shortcut_name());
+        assert!(updated.launch.starts_with(local.launch.parent().unwrap()));
+        assert!(local.launch.is_file());
+        assert!(updated.launch.is_file());
+        assert!(!updated.has_update(&release));
+        assert_eq!(load()?.apps[1].tag, release.tag_name);
+        remove(&updated)?;
+        assert!(!updated.launch.exists());
+        assert!(!local.launch.exists());
+        assert!(app.launch.exists());
         remove(&app)?;
         state.apps.clear();
         save(&state)?;

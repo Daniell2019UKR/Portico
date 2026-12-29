@@ -14,6 +14,8 @@ Portico checks GitHub at startup if a check is due, then every six hours, includ
 
 Automatic updates are enabled for Portico. Managed apps can opt in individually. If an upstream release changes its naming scheme, select the new file manually. GitHub API rate limits apply.
 
+While Portico is in the tray, it sends silent Windows notifications for newly found releases and completed updates. A check groups multiple apps into one notification. Portico remembers pending releases it has already announced so repeated checks do not repeat the same notification.
+
 Managed packages are installed side by side per release. If a portable app saves settings beside its executable, its previous version's settings remain in that version's folder. The Open folder action shows the current installation. Removing an app deletes all versions installed by Portico.
 
 ## Build and release

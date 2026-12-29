@@ -38,6 +38,7 @@ pub struct State {
     pub auto_update: bool,
     pub self_repo: String,
     pub last_check: u64,
+    pub notified_updates: std::collections::BTreeMap<String, String>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -46,6 +47,7 @@ impl Default for State {
             auto_update: true,
             self_repo: option_env!("PORTICO_UPDATE_REPO").unwrap_or("").into(),
             last_check: 0,
+            notified_updates: Default::default(),
         }
     }
 }
@@ -601,6 +603,7 @@ pub fn uninstall_manager() -> Result<()> {
     }
     set_startup(false)?;
     remove_shortcut("Portico")?;
+    crate::notifications::unregister();
     script(
         r#"$ErrorActionPreference='Stop'; Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Portico' -ErrorAction SilentlyContinue; Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 3; Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA ''Portico\Portico.exe'') -Force'"#,
         &[],

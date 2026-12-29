@@ -1,4 +1,5 @@
 use crate::engine::{self, App, Asset, Release, State};
+use crate::notifications::{self, ReleaseNotice};
 use crate::tray::{Action, Tray};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use std::{
@@ -286,6 +287,15 @@ impl Portico {
             match event {
                 Event::Found(repo, rel, assets) => self.selected = Some((repo, rel, assets)),
                 Event::Installed(app) => {
+                    let updated = self.state.apps.iter().any(|previous| {
+                        previous.repo.eq_ignore_ascii_case(&app.repo) && previous.tag != app.tag
+                    });
+                    if self.hidden && updated {
+                        let _ = notifications::show(&[], &[app_release_notice(&app)]);
+                    }
+                    self.state
+                        .notified_updates
+                        .remove(&app.repo.to_ascii_lowercase());
                     self.updates
                         .retain(|(a, _, _)| !a.repo.eq_ignore_ascii_case(&app.repo));
                     self.state
@@ -298,7 +308,46 @@ impl Portico {
                     self.repo_input.clear();
                     self.page = Page::Library;
                 }
-                Event::Checked(state, updates, own, errors) => {
+                Event::Checked(mut state, updates, own, errors) => {
+                    if self.hidden {
+                        let installed: Vec<_> = state
+                            .apps
+                            .iter()
+                            .zip(&self.state.apps)
+                            .filter(|(new, old)| new.tag != old.tag)
+                            .map(|(app, _)| app_release_notice(app))
+                            .collect();
+                        let mut pending: Vec<_> = updates
+                            .iter()
+                            .map(|(app, release, _)| {
+                                (
+                                    app.repo.to_ascii_lowercase(),
+                                    ReleaseNotice {
+                                        name: app_name(&app.repo).into(),
+                                        version: release.tag_name.clone(),
+                                    },
+                                )
+                            })
+                            .collect();
+                        if let Some((release, _)) = &own {
+                            pending.push((
+                                "portico".into(),
+                                ReleaseNotice {
+                                    name: "Portico".into(),
+                                    version: release.tag_name.clone(),
+                                },
+                            ));
+                        }
+                        pending.retain(|(key, notice)| {
+                            state.notified_updates.get(key) != Some(&notice.version)
+                        });
+                        let (keys, found): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+                        if notifications::show(&found, &installed).is_ok() {
+                            for (key, notice) in keys.into_iter().zip(found) {
+                                state.notified_updates.insert(key, notice.version);
+                            }
+                        }
+                    }
                     self.state = state;
                     self.updates = updates;
                     self.own = own;
@@ -319,6 +368,9 @@ impl Portico {
                     }
                 }
                 Event::Removed(repo) => {
+                    self.state
+                        .notified_updates
+                        .remove(&repo.to_ascii_lowercase());
                     self.state.apps.retain(|a| a.repo != repo);
                     self.updates.retain(|(a, _, _)| a.repo != repo);
                     self.persist();
@@ -400,6 +452,13 @@ fn subdued(ui: &mut egui::Ui, text: impl Into<String>) {
 }
 fn app_name(repo: &str) -> &str {
     repo.split('/').last().unwrap_or(repo)
+}
+
+fn app_release_notice(app: &App) -> ReleaseNotice {
+    ReleaseNotice {
+        name: app_name(&app.repo).into(),
+        version: app.tag.clone(),
+    }
 }
 
 impl eframe::App for Portico {

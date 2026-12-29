@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod engine;
+mod notifications;
 mod tray;
 mod ui;
 
@@ -35,6 +36,15 @@ fn start() -> engine::Result<()> {
     };
     if args.get(1).is_some_and(|arg| arg == "--updated") {
         engine::register_manager(&exe)?;
+        if background {
+            let _ = notifications::show(
+                &[],
+                &[notifications::ReleaseNotice {
+                    name: "Portico".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                }],
+            );
+        }
     }
     let state = engine::load()?;
     let options = eframe::NativeOptions {

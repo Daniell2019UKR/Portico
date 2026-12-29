@@ -280,7 +280,7 @@ impl Portico {
             Ok(Event::Checked(state, updates, own, errors))
         });
     }
-    fn process_events(&mut self, ctx: &egui::Context) {
+    fn process_events(&mut self) {
         while let Ok(event) = self.receiver.try_recv() {
             self.busy = false;
             match event {
@@ -324,10 +324,7 @@ impl Portico {
                     self.persist();
                     self.notice = "Приложение удалено.".into();
                 }
-                Event::Restart => {
-                    self.exit_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                Event::Restart => self.exit_requested = true,
                 Event::Error(e) => self.notice = e,
             }
         }
@@ -362,9 +359,9 @@ impl Portico {
                 Action::Exit => self.exit_requested = true,
             }
         }
-        if self.exit_requested && !self.busy {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if ctx.input(|input| input.viewport().close_requested()) {
+        if ctx.input(|input| input.viewport().close_requested())
+            && (!self.exit_requested || self.busy)
+        {
             if self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -408,7 +405,17 @@ fn app_name(repo: &str) -> &str {
 impl eframe::App for Portico {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.window_lifecycle(ctx);
-        self.process_events(ctx);
+        self.process_events();
+        if self.exit_requested && !self.busy {
+            if !ctx.input(|input| input.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                // Eframe consumes Close on the next frame, even when the window is hidden.
+                if let Some(tray) = &self.tray {
+                    tray.wake.request();
+                }
+            }
+            return;
+        }
         if !self.busy
             && !self.exit_requested
             && (!self.state.apps.is_empty() || !self.state.self_repo.is_empty())

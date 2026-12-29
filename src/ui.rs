@@ -1,4 +1,5 @@
 use crate::engine::{self, App, Asset, Release, State};
+use crate::tray::{Action, Tray};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use std::{
     sync::mpsc::{self, Receiver, Sender},
@@ -127,12 +128,16 @@ pub struct Portico {
     busy: bool,
     notice: String,
     confirm_remove: Option<App>,
-    initial_check: bool,
+    tray: Option<Tray>,
+    hidden: bool,
+    hide_on_start: bool,
+    exit_requested: bool,
+    autostart: bool,
     palette: Palette,
     next_theme_check: std::time::Instant,
 }
 impl Portico {
-    pub fn new(cc: &eframe::CreationContext<'_>, state: State) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, state: State, background: bool) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
         let palette = Palette::system();
         style.visuals = palette.visuals();
@@ -163,6 +168,11 @@ impl Portico {
             .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
         cc.egui_ctx.set_style(style);
         let (sender, receiver) = mpsc::channel();
+        let (tray, notice) = match Tray::new(cc) {
+            Ok(tray) => (Some(tray), String::new()),
+            Err(error) => (None, format!("Не удалось добавить значок в трей: {error}")),
+        };
+        let hide_on_start = background && tray.is_some();
         Self {
             state,
             page: Page::Library,
@@ -174,9 +184,13 @@ impl Portico {
             sender,
             receiver,
             busy: false,
-            notice: String::new(),
+            notice,
             confirm_remove: None,
-            initial_check: true,
+            tray,
+            hidden: false,
+            hide_on_start,
+            exit_requested: false,
+            autostart: engine::startup_enabled().unwrap_or(false),
             palette,
             next_theme_check: std::time::Instant::now(),
         }
@@ -188,9 +202,13 @@ impl Portico {
         self.busy = true;
         self.notice.clear();
         let tx = self.sender.clone();
+        let wake = self.tray.as_ref().map(|tray| tray.wake.clone());
         std::thread::spawn(move || {
             let event = job().unwrap_or_else(|e| Event::Error(e.to_string()));
             let _ = tx.send(event);
+            if let Some(wake) = wake {
+                wake.request();
+            }
         });
     }
     fn persist(&mut self) {
@@ -290,10 +308,11 @@ impl Portico {
                     } else {
                         errors.join("\n")
                     };
-                    if self.state.auto_update {
+                    if self.state.auto_update && !self.exit_requested {
                         if let Some((_, asset)) = self.own.clone() {
+                            let hidden = self.hidden;
                             self.job(move || {
-                                engine::update_self(&asset)?;
+                                engine::update_self(&asset, hidden)?;
                                 Ok(Event::Restart)
                             });
                         }
@@ -305,8 +324,54 @@ impl Portico {
                     self.persist();
                     self.notice = "Приложение удалено.".into();
                 }
-                Event::Restart => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Event::Restart => {
+                    self.exit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 Event::Error(e) => self.notice = e,
+            }
+        }
+    }
+
+    fn window_lifecycle(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.hide_on_start) {
+            self.hidden = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else if ctx.input(|input| {
+            input.events.iter().rev().find_map(|event| match event {
+                egui::Event::WindowFocused(focused) => Some(*focused),
+                _ => None,
+            }) == Some(true)
+        }) {
+            self.hidden = false;
+        }
+        while let Some(action) = self
+            .tray
+            .as_ref()
+            .and_then(|tray| tray.actions.try_recv().ok())
+        {
+            match action {
+                Action::Open => {
+                    self.hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Action::Check if !self.exit_requested => self.check(),
+                Action::Check => {}
+                Action::Exit => self.exit_requested = true,
+            }
+        }
+        if self.exit_requested && !self.busy {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if ctx.input(|input| input.viewport().close_requested()) {
+            if self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden = true;
+            } else if self.busy {
+                self.exit_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
     }
@@ -342,7 +407,25 @@ fn app_name(repo: &str) -> &str {
 
 impl eframe::App for Portico {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.window_lifecycle(ctx);
         self.process_events(ctx);
+        if !self.busy
+            && !self.exit_requested
+            && (!self.state.apps.is_empty() || !self.state.self_repo.is_empty())
+            && engine::now().saturating_sub(self.state.last_check) >= 6 * 3600
+        {
+            self.check();
+        }
+        ctx.request_repaint_after(if self.busy {
+            Duration::from_millis(200)
+        } else if self.hidden {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(3)
+        });
+        if self.hidden || self.exit_requested {
+            return;
+        }
         let now = std::time::Instant::now();
         if now >= self.next_theme_check {
             let palette = Palette::system();
@@ -359,24 +442,6 @@ impl eframe::App for Portico {
             accent,
             ..
         } = self.palette;
-        if self.busy && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.notice = "Дождитесь завершения операции перед закрытием Portico.".into();
-        }
-        if self.initial_check || engine::now().saturating_sub(self.state.last_check) > 6 * 3600 {
-            self.initial_check = false;
-            if !self.busy
-                && (!self.state.apps.is_empty() || !self.state.self_repo.is_empty())
-                && engine::now().saturating_sub(self.state.last_check) > 6 * 3600
-            {
-                self.check();
-            }
-        }
-        ctx.request_repaint_after(if self.busy {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(3)
-        });
         egui::SidePanel::left("navigation")
             .exact_width(204.0)
             .resizable(false)
@@ -472,7 +537,7 @@ impl eframe::App for Portico {
                     Page::Updates=>{
                         title(ui,"Обновления");subdued(ui,"Новые версии приложений и Portico.");
                         if primary(ui,"Проверить сейчас",!self.busy){self.check();}
-                        if let Some((rel,asset))=self.own.clone(){frame(tonal).show(ui,|ui|{ui.label(RichText::new(format!("Portico {}",rel.tag_name)).size(23.0));if primary(ui,"Обновить и перезапустить",!self.busy){self.job(move||{engine::update_self(&asset)?;Ok(Event::Restart)});}});}
+                        if let Some((rel,asset))=self.own.clone(){frame(tonal).show(ui,|ui|{ui.label(RichText::new(format!("Portico {}",rel.tag_name)).size(23.0));if primary(ui,"Обновить и перезапустить",!self.busy){self.job(move||{engine::update_self(&asset, false)?;Ok(Event::Restart)});}});}
                         for (app,rel,asset) in self.updates.clone(){frame(surface).show(ui,|ui|{
                             ui.label(RichText::new(app_name(&app.repo)).size(22.0).strong());subdued(ui,format!("{}  →  {}",app.tag,rel.tag_name));
                             if primary(ui,"Установить обновление",!self.busy){self.install(app.repo,rel,asset);}
@@ -484,7 +549,19 @@ impl eframe::App for Portico {
                         frame(surface).show(ui,|ui|{
                             ui.label(RichText::new("Автообновления").size(22.0).strong());
                             if ui.add_enabled(!self.busy,egui::Checkbox::new(&mut self.state.auto_update,"Устанавливать обновления автоматически")).changed(){self.persist();}
-                            subdued(ui,"Portico проверяет релизы каждые шесть часов, пока открыто окно. Для каждой программы автообновление включается отдельно.");
+                            subdued(ui,"Portico проверяет релизы каждые шесть часов, в том числе в трее. Для каждой программы автообновление включается отдельно.");
+                        });
+                        frame(surface).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new("Запуск Windows").size(22.0).strong());
+                            let mut autostart = self.autostart;
+                            if ui.checkbox(&mut autostart, "Запускать Portico при входе в Windows").changed() {
+                                match engine::set_startup(autostart) {
+                                    Ok(()) => self.autostart = autostart,
+                                    Err(error) => self.notice = format!("Не удалось изменить автозапуск: {error}"),
+                                }
+                            }
+                            subdued(ui, "При входе в Windows Portico запустится в трее.");
                         });
                         frame(surface).show(ui,|ui|{
                             ui.label(RichText::new("Источник обновлений Portico").size(22.0).strong());

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod engine;
+mod tray;
 mod ui;
 
 fn main() {
@@ -26,7 +27,12 @@ fn start() -> engine::Result<()> {
     {
         return engine::install_manager();
     }
-    let _lock = engine::lock()?;
+    let background = args.iter().any(|arg| arg == "--background");
+    let _lock = match engine::lock() {
+        Ok(lock) => lock,
+        Err(_) if tray::show_existing(!background) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     if args.get(1).is_some_and(|arg| arg == "--updated") {
         engine::register_manager(&exe)?;
     }
@@ -34,13 +40,14 @@ fn start() -> engine::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui()
             .with_inner_size([1100.0, 730.0])
-            .with_min_inner_size([800.0, 540.0]),
+            .with_min_inner_size([800.0, 540.0])
+            .with_visible(!background),
         ..Default::default()
     };
     eframe::run_native(
         "Portico",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::Portico::new(cc, state)))),
+        Box::new(move |cc| Ok(Box::new(ui::Portico::new(cc, state, background)))),
     )
     .map_err(|e| e.to_string().into())
 }

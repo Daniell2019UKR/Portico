@@ -15,7 +15,7 @@ jobs:
         env:
           PORTICO_UPDATE_REPO: ${{ github.repository }}
         run: |
-          cargo test --locked
+          cargo test --release --locked
           cargo build --release --locked
           Copy-Item target/release/portico.exe Portico.exe
           Copy-Item target/release/portico.exe Portico-Setup.exe

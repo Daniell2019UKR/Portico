@@ -539,6 +539,40 @@ pub fn now() -> u64 {
 pub fn manager_exe() -> PathBuf {
     base().join("Portico.exe")
 }
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn startup_command(exe: &Path) -> String {
+    format!("\"{}\" --background", exe.display())
+}
+
+pub fn startup_enabled() -> Result<bool> {
+    let value = windows_registry::CURRENT_USER
+        .open(RUN_KEY)
+        .and_then(|key| key.get_string("Portico"));
+    match value {
+        Ok(value) => Ok(value.eq_ignore_ascii_case(&startup_command(&manager_exe()))),
+        Err(error) if matches!(error.code().0 as u32, 0x80070002 | 0x80070003) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn set_startup(enabled: bool) -> Result<()> {
+    let target = manager_exe();
+    if enabled {
+        if std::env::current_exe()? != target {
+            return Err("Для автозапуска установите Portico через Portico-Setup.exe.".into());
+        }
+        windows_registry::CURRENT_USER
+            .create(RUN_KEY)?
+            .set_string("Portico", startup_command(&target))?;
+    } else if startup_enabled()? {
+        windows_registry::CURRENT_USER
+            .create(RUN_KEY)?
+            .remove_value("Portico")?;
+    }
+    Ok(())
+}
+
 pub fn install_manager() -> Result<()> {
     let lock = lock()?;
     let target = manager_exe();
@@ -565,6 +599,7 @@ pub fn uninstall_manager() -> Result<()> {
     if !load()?.apps.is_empty() {
         return Err("Перед удалением Portico удалите управляемые приложения из библиотеки.".into());
     }
+    set_startup(false)?;
     remove_shortcut("Portico")?;
     script(
         r#"$ErrorActionPreference='Stop'; Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Portico' -ErrorAction SilentlyContinue; Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 3; Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA ''Portico\Portico.exe'') -Force'"#,
@@ -589,7 +624,7 @@ pub fn self_release(input: &str) -> Result<Option<(Release, Asset)>> {
         .ok_or("В релизе нет Portico.exe")?;
     Ok(Some((rel, asset)))
 }
-pub fn update_self(asset: &Asset) -> Result<()> {
+pub fn update_self(asset: &Asset, background: bool) -> Result<()> {
     let target = std::env::current_exe()?;
     if target != manager_exe() {
         return Err("Для автообновления установите Portico через Portico-Setup.exe.".into());
@@ -608,11 +643,12 @@ pub fn update_self(asset: &Asset) -> Result<()> {
     }
     let helper = dir.join("Portico.replacer.exe");
     fs::copy(&target, &helper)?;
-    Command::new(helper)
-        .arg("--replace-self")
-        .arg(target)
-        .arg(payload)
-        .spawn()?;
+    let mut command = Command::new(helper);
+    command.arg("--replace-self").arg(target).arg(payload);
+    if background {
+        command.arg("--background");
+    }
+    command.spawn()?;
     Ok(())
 }
 pub fn replace_self(args: &[String]) -> Result<()> {
@@ -631,7 +667,12 @@ pub fn replace_self(args: &[String]) -> Result<()> {
                 let _ = fs::rename(&backup, &target);
                 return Err(e.into());
             }
-            if let Err(e) = Command::new(&target).arg("--updated").spawn() {
+            let mut command = Command::new(&target);
+            command.arg("--updated");
+            if args.iter().skip(4).any(|arg| arg == "--background") {
+                command.arg("--background");
+            }
+            if let Err(e) = command.spawn() {
                 fs::rename(&target, &payload)?;
                 fs::rename(&backup, &target)?;
                 return Err(e.into());
@@ -651,6 +692,13 @@ pub fn message(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_startup_quotes_the_install_path() {
+        assert_eq!(
+            startup_command(Path::new(r"C:\Users\Test User\Portico\Portico.exe")),
+            r#""C:\Users\Test User\Portico\Portico.exe" --background"#
+        );
+    }
     #[test]
     fn windows_names_and_asset_versions() {
         assert!(!safe_filename("NUL.txt"));

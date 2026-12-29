@@ -10,7 +10,9 @@ Download [Portico-Setup.exe](https://github.com/Daniell2019UKR/Portico/releases/
 2. Choose a portable ZIP archive or standalone EXE. Portico suggests a Windows package and identifies a launch executable inside ZIP archives.
 3. Launch the app from Portico or the Start menu. Manage updates and removal from Portico.
 
-Portico checks GitHub at startup if its last check was over six hours ago, then every six hours while the window is open. Automatic updates are enabled for Portico. Managed apps can opt in individually. If an upstream release changes its naming scheme, select the new file manually. GitHub API rate limits apply.
+Portico checks GitHub at startup if a check is due, then every six hours, including while it runs in the Windows notification area. Closing the window sends Portico to the tray. Use the tray icon to reopen it, check for updates, or quit. In **Настройки → Запуск Windows**, enable **Запускать Portico при входе в Windows** to start in the tray when you sign in. This setting is off by default.
+
+Automatic updates are enabled for Portico. Managed apps can opt in individually. If an upstream release changes its naming scheme, select the new file manually. GitHub API rate limits apply.
 
 Managed packages are installed side by side per release. If a portable app saves settings beside its executable, its previous version's settings remain in that version's folder. The Open folder action shows the current installation. Removing an app deletes all versions installed by Portico.
 

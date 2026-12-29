@@ -11,13 +11,19 @@ fn main() {
 fn start() -> engine::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("--remove-app") => return engine::remove_registered(args.get(2).ok_or("Missing repository")?),
+        Some("--remove-app") => {
+            return engine::remove_registered(args.get(2).ok_or("Не указан репозиторий")?)
+        }
         Some("--uninstall") => return engine::uninstall_manager(),
         Some("--replace-self") => return engine::replace_self(&args),
         _ => {}
     }
     let exe = std::env::current_exe()?;
-    if args.iter().any(|arg| arg == "--install") || exe.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("Portico-Setup")) {
+    if args.iter().any(|arg| arg == "--install")
+        || exe
+            .file_stem()
+            .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("Portico-Setup"))
+    {
         return engine::install_manager();
     }
     let _lock = engine::lock()?;
@@ -26,10 +32,18 @@ fn start() -> engine::Result<()> {
     }
     let state = engine::load()?;
     let options = eframe::NativeOptions {
-        viewport: egui().with_inner_size([1100.0, 730.0]).with_min_inner_size([800.0, 540.0]),
+        viewport: egui()
+            .with_inner_size([1100.0, 730.0])
+            .with_min_inner_size([800.0, 540.0]),
         ..Default::default()
     };
-    eframe::run_native("Portico", options, Box::new(move |cc| Ok(Box::new(ui::Portico::new(cc, state)))))
-        .map_err(|e| e.to_string().into())
+    eframe::run_native(
+        "Portico",
+        options,
+        Box::new(move |cc| Ok(Box::new(ui::Portico::new(cc, state)))),
+    )
+    .map_err(|e| e.to_string().into())
 }
-fn egui() -> eframe::egui::ViewportBuilder { eframe::egui::ViewportBuilder::default() }
+fn egui() -> eframe::egui::ViewportBuilder {
+    eframe::egui::ViewportBuilder::default()
+}

@@ -1,6 +1,6 @@
 # Portico
 
-Portico installs and updates portable Windows applications from GitHub Releases. It is written in Rust and has a desktop interface inspired by Material 3 Expressive.
+Portico installs and updates portable Windows applications from GitHub Releases. It is written in Rust and has a Russian desktop interface inspired by Material 3 Expressive. It follows the Windows accent color and light or dark app theme.
 
 ## Install
 

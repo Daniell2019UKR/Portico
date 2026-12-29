@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek};
 use std::{
     fs, io,
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -30,6 +31,44 @@ pub struct App {
     pub asset: String,
     pub launch: PathBuf,
     pub automatic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalApp>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LocalApp {
+    id: String,
+    name: String,
+}
+impl App {
+    pub fn id(&self) -> &str {
+        self.local.as_ref().map_or(&self.repo, |local| &local.id)
+    }
+
+    pub fn name(&self) -> &str {
+        self.local.as_ref().map_or_else(
+            || self.repo.rsplit('/').next().unwrap_or(&self.repo),
+            |local| &local.name,
+        )
+    }
+
+    fn shortcut_name(&self) -> String {
+        match &self.local {
+            Some(local) => {
+                let name = if valid_local_name(&local.name) {
+                    &local.name
+                } else {
+                    "Программа"
+                };
+                let suffix = local
+                    .id
+                    .strip_prefix("local-")
+                    .unwrap_or_default()
+                    .trim_start_matches('0');
+                format!("{name} ({suffix})")
+            }
+            None => slug(&self.repo),
+        }
+    }
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -267,7 +306,7 @@ fn download(asset: &Asset, target: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn extract(zip: &Path, dir: &Path) -> Result<()> {
+fn extract(zip: &Path, dir: &Path, zone: Option<&[u8]>) -> Result<()> {
     let mut archive = zip::ZipArchive::new(fs::File::open(zip)?)?;
     if archive.len() > 50_000 {
         return Err("В ZIP слишком много файлов".into());
@@ -303,8 +342,11 @@ fn extract(zip: &Path, dir: &Path) -> Result<()> {
             }
             let expected = entry.size();
             let mut limited = io::Read::take(entry, expected + 1);
-            if io::copy(&mut limited, &mut fs::File::create_new(dest)?)? != expected {
+            if io::copy(&mut limited, &mut fs::File::create_new(&dest)?)? != expected {
                 return Err("Размер файла в ZIP не совпадает с заявленным".into());
+            }
+            if let Some(zone) = zone {
+                fs::write(zone_path(&dest), zone)?;
             }
         }
     }
@@ -331,17 +373,16 @@ fn is_windows_exe(path: &Path) -> bool {
     .unwrap_or(false)
 }
 fn executables(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            executables(&entry.path(), found)?;
-        } else if entry
-            .path()
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-            && is_windows_exe(&entry.path())
-        {
-            found.push(entry.path());
+    let mut directories = vec![dir.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                directories.push(path);
+            } else if has_extension(&path, "exe") && is_windows_exe(&path) {
+                found.push(path);
+            }
         }
     }
     Ok(())
@@ -349,13 +390,25 @@ fn executables(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
 fn choose_exe(dir: &Path, repo: &str, previous: Option<&Path>) -> Result<PathBuf> {
     let mut found = Vec::new();
     executables(dir, &mut found)?;
+    sort_executables(
+        &mut found,
+        repo.rsplit('/').next().unwrap_or(repo),
+        previous,
+    );
+    found
+        .into_iter()
+        .next()
+        .ok_or_else(|| "В архиве нет подходящего EXE".into())
+}
+
+fn sort_executables(found: &mut [PathBuf], name: &str, previous: Option<&Path>) {
     let normalize = |s: &str| {
         s.to_ascii_lowercase()
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
     };
-    let name = normalize(repo.split('/').last().unwrap_or(repo));
+    let name = normalize(name);
     found.sort_by_key(|p| {
         let stem = p.file_stem().unwrap_or_default().to_string_lossy();
         let n = normalize(&stem);
@@ -380,7 +433,7 @@ fn choose_exe(dir: &Path, repo: &str, previous: Option<&Path>) -> Result<PathBuf
                 0
             } else if n == name {
                 1
-            } else if !utility && n.contains(&name) {
+            } else if !utility && !name.is_empty() && n.contains(&name) {
                 2
             } else if !utility {
                 3
@@ -390,10 +443,190 @@ fn choose_exe(dir: &Path, repo: &str, previous: Option<&Path>) -> Result<PathBuf
             p.components().count(),
         )
     });
-    found
-        .into_iter()
-        .next()
-        .ok_or_else(|| "В архиве нет подходящего EXE".into())
+}
+
+fn has_extension(path: &Path, wanted: &str) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(wanted))
+}
+
+pub fn valid_local_name(name: &str) -> bool {
+    name.encode_utf16().count() <= 80 && safe_filename(name)
+}
+
+fn zone_path(path: &Path) -> std::ffi::OsString {
+    let mut name = path.as_os_str().to_owned();
+    name.push(":Zone.Identifier");
+    name
+}
+
+fn archive_zone(path: &Path) -> Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(zone_path(path)) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut zone = Vec::new();
+    file.take(64 * 1024 + 1).read_to_end(&mut zone)?;
+    if zone.len() > 64 * 1024 {
+        return Err("Слишком большая метка происхождения ZIP.".into());
+    }
+    Ok(Some(zone))
+}
+
+fn checked_source(path: &Path) -> Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    const REPARSE_POINT: u32 = 0x400;
+    if metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err("В исходном пакете есть ссылка или точка подключения.".into());
+    }
+    Ok(metadata)
+}
+
+fn copy_package_tree(source: &Path, destination: &Path) -> Result<()> {
+    let mut directories = vec![(source.to_owned(), destination.to_owned())];
+    while let Some((source, destination)) = directories.pop() {
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            if !safe_filename(&entry.file_name().to_string_lossy()) {
+                return Err("В папке есть имя, которое нельзя безопасно скопировать.".into());
+            }
+            let target = destination.join(entry.file_name());
+            let metadata = checked_source(&entry.path())?;
+            if metadata.is_dir() {
+                fs::create_dir(&target)?;
+                directories.push((entry.path(), target));
+            } else if metadata.is_file() {
+                fs::copy(entry.path(), target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub struct LocalImport {
+    id: String,
+    folder: PathBuf,
+    committed: bool,
+    pub source: String,
+    pub executables: Vec<PathBuf>,
+}
+
+impl Drop for LocalImport {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.folder);
+        }
+    }
+}
+
+pub fn prepare_local(source: &Path) -> Result<LocalImport> {
+    let metadata = checked_source(source)?;
+    let source = fs::canonicalize(source)?;
+    let label = source
+        .file_name()
+        .ok_or("Выберите файл или папку программы.")?;
+    if !metadata.is_dir() && !has_extension(&source, "exe") && !has_extension(&source, "zip") {
+        return Err("Выберите EXE, ZIP или папку программы.".into());
+    }
+    if metadata.is_file()
+        && has_extension(&source, "exe")
+        && !safe_filename(&label.to_string_lossy())
+    {
+        return Err("Недопустимое имя EXE.".into());
+    }
+    fs::create_dir_all(base())?;
+    let apps = base().join("apps");
+    let location = if apps.exists() {
+        fs::canonicalize(&apps)?
+    } else {
+        fs::canonicalize(base())?.join("apps")
+    };
+    if metadata.is_dir() && location.starts_with(&source) {
+        return Err("Выберите папку программы вне родительской папки библиотеки Portico.".into());
+    }
+    fs::create_dir_all(&apps)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let id = format!("local-{stamp:032x}");
+    let folder = apps.join(&id);
+    fs::create_dir(&folder)?;
+    let mut import = LocalImport {
+        id,
+        folder,
+        committed: false,
+        source: label.to_string_lossy().into_owned(),
+        executables: Vec::new(),
+    };
+    if metadata.is_dir() {
+        copy_package_tree(&source, &import.folder)?;
+    } else if has_extension(&source, "zip") {
+        extract(&source, &import.folder, archive_zone(&source)?.as_deref())?;
+    } else {
+        fs::copy(&source, import.folder.join(label))?;
+    }
+    executables(&import.folder, &mut import.executables)?;
+    if import.executables.is_empty() {
+        return Err("В пакете нет подходящего EXE для Windows.".into());
+    }
+    let name = if metadata.is_dir() {
+        label
+    } else {
+        source.file_stem().unwrap_or(label)
+    };
+    sort_executables(&mut import.executables, &name.to_string_lossy(), None);
+    for exe in &mut import.executables {
+        *exe = exe.strip_prefix(&import.folder)?.to_owned();
+    }
+    Ok(import)
+}
+
+pub fn install_local(
+    mut import: LocalImport,
+    index: usize,
+    name: String,
+    state: &mut State,
+) -> Result<App> {
+    let name = name.trim();
+    if !valid_local_name(name) {
+        return Err("Укажите допустимое название приложения.".into());
+    }
+    let executable = import
+        .executables
+        .get(index)
+        .ok_or("Выберите EXE для запуска.")?;
+    let app = App {
+        repo: String::new(),
+        tag: String::new(),
+        asset: import.source.clone(),
+        launch: import.folder.join(executable),
+        automatic: false,
+        local: Some(LocalApp {
+            id: import.id.clone(),
+            name: name.into(),
+        }),
+    };
+    shortcut(&app.shortcut_name(), &app.launch)?;
+    if let Err(error) = register_app(&app) {
+        let _ = unregister_app(&app);
+        return Err(error);
+    }
+    state.apps.push(app.clone());
+    if let Err(error) = save(state) {
+        state.apps.pop();
+        let _ = unregister_app(&app);
+        return Err(error);
+    }
+    import.committed = true;
+    Ok(app)
 }
 fn script(code: &str, vars: &[(&str, &std::ffi::OsStr)]) -> Result<()> {
     let mut cmd = Command::new("powershell.exe");
@@ -445,63 +678,61 @@ pub fn install(repo: &str, rel: &Release, asset: &Asset, old: Option<&App>) -> R
         let payload = version.join(&asset.name);
         download(asset, &payload)?;
         if asset.name.to_ascii_lowercase().ends_with(".zip") {
-            extract(&payload, &version)?;
+            extract(&payload, &version, None)?;
             fs::remove_file(&payload)?;
         }
         let launch = choose_exe(&version, repo, old.map(|a| a.launch.as_path()))?;
-        shortcut(&slug(repo), &launch)?;
-        if let Err(error) = register_app(repo, &rel.tag_name, &launch) {
-            if let Some(app) = old {
-                let _ = shortcut(&slug(repo), &app.launch);
-                let _ = register_app(repo, &app.tag, &app.launch);
-            } else {
-                let _ = remove_shortcut(&slug(repo));
-            }
-            return Err(error);
-        }
-        Ok(App {
+        let app = App {
             repo: repo.into(),
             tag: rel.tag_name.clone(),
             asset: asset.name.clone(),
             launch,
             automatic: old.is_some_and(|a| a.automatic),
-        })
+            local: None,
+        };
+        shortcut(&app.shortcut_name(), &app.launch)?;
+        if let Err(error) = register_app(&app) {
+            if let Some(old) = old {
+                let _ = shortcut(&old.shortcut_name(), &old.launch);
+                let _ = register_app(old);
+            } else {
+                let _ = unregister_app(&app);
+            }
+            return Err(error);
+        }
+        Ok(app)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&version);
     }
     result
 }
-fn register_app(repo: &str, tag: &str, exe: &Path) -> Result<()> {
+fn register_app(app: &App) -> Result<()> {
     let manager = std::env::current_exe()?;
-    let key = format!("Portico_{}", slug(repo));
+    let key = format!("Portico_{}", slug(app.id()));
     script(
-        r#"$ErrorActionPreference='Stop'; $r=Join-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' $env:PORTICO_KEY; New-Item -Path $r -Force | Out-Null; New-ItemProperty $r DisplayName -Value $env:PORTICO_NAME -Force | Out-Null; New-ItemProperty $r DisplayVersion -Value $env:PORTICO_VERSION -Force | Out-Null; New-ItemProperty $r DisplayIcon -Value $env:PORTICO_EXE -Force | Out-Null; New-ItemProperty $r UninstallString -Value ('"'+$env:PORTICO_MANAGER+'" --remove-app "'+$env:PORTICO_REPO+'"') -Force | Out-Null"#,
+        r#"$ErrorActionPreference='Stop'; $r=Join-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' $env:PORTICO_KEY; New-Item -Path $r -Force | Out-Null; New-ItemProperty $r DisplayName -Value $env:PORTICO_NAME -Force | Out-Null; if($env:PORTICO_VERSION){ New-ItemProperty $r DisplayVersion -Value $env:PORTICO_VERSION -Force | Out-Null }; New-ItemProperty $r DisplayIcon -Value $env:PORTICO_EXE -Force | Out-Null; New-ItemProperty $r UninstallString -Value ('"'+$env:PORTICO_MANAGER+'" --remove-app "'+$env:PORTICO_REPO+'"') -Force | Out-Null"#,
         &[
             ("PORTICO_KEY", key.as_ref()),
-            (
-                "PORTICO_NAME",
-                repo.split('/').last().unwrap_or(repo).as_ref(),
-            ),
-            ("PORTICO_REPO", repo.as_ref()),
-            ("PORTICO_VERSION", tag.as_ref()),
-            ("PORTICO_EXE", exe.as_os_str()),
+            ("PORTICO_NAME", app.name().as_ref()),
+            ("PORTICO_REPO", app.id().as_ref()),
+            ("PORTICO_VERSION", app.tag.as_ref()),
+            ("PORTICO_EXE", app.launch.as_os_str()),
             ("PORTICO_MANAGER", manager.as_os_str()),
         ],
     )
 }
 pub fn remove_registered(input: &str) -> Result<()> {
     let _lock = lock()?;
-    let repo = repo(input)?;
     let mut state = load()?;
     let app = state
         .apps
         .iter()
-        .find(|a| a.repo.eq_ignore_ascii_case(&repo))
+        .find(|a| a.id().eq_ignore_ascii_case(input))
         .cloned()
         .ok_or("Приложение отсутствует в библиотеке")?;
     remove(&app)?;
-    state.apps.retain(|a| a.repo != app.repo);
+    state.apps.retain(|a| a.id() != app.id());
     save(&state)
 }
 pub fn launch(app: &App) -> Result<()> {
@@ -511,17 +742,32 @@ pub fn launch(app: &App) -> Result<()> {
     Ok(())
 }
 pub fn remove(app: &App) -> Result<()> {
-    let checked_repo = repo(&app.repo)?;
-    let tree = base().join("apps").join(slug(&checked_repo));
+    let key = if let Some(local) = &app.local {
+        let digits = local
+            .id
+            .strip_prefix("local-")
+            .ok_or("Недопустимый идентификатор программы.")?;
+        if digits.len() != 32 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Недопустимый идентификатор программы.".into());
+        }
+        local.id.clone()
+    } else {
+        slug(&repo(&app.repo)?)
+    };
+    let tree = base().join("apps").join(key);
     if tree.exists() {
         fs::remove_dir_all(tree)?;
     }
-    remove_shortcut(&slug(&app.repo))?;
+    unregister_app(app)
+}
+
+fn unregister_app(app: &App) -> Result<()> {
+    remove_shortcut(&app.shortcut_name())?;
     script(
         r#"$ErrorActionPreference='Stop'; $r=Join-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' $env:PORTICO_KEY; if(Test-Path $r){Remove-Item $r -Force}"#,
         &[(
             "PORTICO_KEY",
-            format!("Portico_{}", slug(&app.repo)).as_ref(),
+            format!("Portico_{}", slug(app.id())).as_ref(),
         )],
     )?;
     Ok(())
@@ -695,6 +941,18 @@ pub fn message(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_display_name_does_not_replace_the_installation_id() {
+        let old_app: App = serde_json::from_str(
+            r#"{"repo":"author/program","tag":"v1","asset":"program.exe","launch":"program.exe","automatic":true}"#,
+        ).unwrap();
+        assert_eq!(old_app.id(), "author/program");
+        assert_eq!(old_app.name(), "program");
+        assert!(old_app.local.is_none());
+        assert!(valid_local_name("Моя программа"));
+        assert!(!valid_local_name("..\\other"));
+        assert!(!valid_local_name("NUL"));
+    }
     #[test]
     fn windows_startup_quotes_the_install_path() {
         assert_eq!(

@@ -99,6 +99,7 @@ impl Palette {
 
 enum Event {
     Found(String, Release, Vec<Asset>),
+    LocalPrepared(engine::LocalImport),
     Installed(App),
     Checked(
         State,
@@ -122,6 +123,7 @@ pub struct Portico {
     query: String,
     repo_input: String,
     selected: Option<(String, Release, Vec<Asset>)>,
+    selected_local: Option<(engine::LocalImport, String, usize)>,
     updates: Vec<(App, Release, Asset)>,
     own: Option<(Release, Asset)>,
     sender: Sender<Event>,
@@ -180,6 +182,7 @@ impl Portico {
             query: String::new(),
             repo_input: String::new(),
             selected: None,
+            selected_local: None,
             updates: Vec::new(),
             own: None,
             sender,
@@ -230,6 +233,19 @@ impl Portico {
             Ok(Event::Found(repo, rel, assets))
         });
     }
+    fn browse_local(&mut self, frame: &eframe::Frame, folder: bool) {
+        if self.busy || self.selected_local.is_some() {
+            return;
+        }
+        match crate::picker::choose(frame, folder) {
+            Ok(Some(path)) => {
+                self.selected = None;
+                self.job(move || Ok(Event::LocalPrepared(engine::prepare_local(&path)?)));
+            }
+            Ok(None) => {}
+            Err(error) => self.notice = format!("Не удалось выбрать пакет: {error}"),
+        }
+    }
     fn install(&mut self, repo: String, rel: Release, asset: Asset) {
         let existing = self
             .state
@@ -251,7 +267,7 @@ impl Portico {
         self.job(move || {
             let mut updates = Vec::new();
             let mut errors = Vec::new();
-            for app in &mut state.apps {
+            for app in state.apps.iter_mut().filter(|app| app.local.is_none()) {
                 match engine::release(&app.repo) {
                     Ok(rel) if rel.tag_name != app.tag => match engine::matching(app, &rel) {
                         Ok(asset) if state.auto_update && app.automatic => {
@@ -286,24 +302,38 @@ impl Portico {
             self.busy = false;
             match event {
                 Event::Found(repo, rel, assets) => self.selected = Some((repo, rel, assets)),
+                Event::LocalPrepared(import) => {
+                    let name = import.executables[0]
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Portable-программа".into());
+                    self.selected_local = Some((import, name, 0));
+                }
                 Event::Installed(app) => {
                     let updated = self.state.apps.iter().any(|previous| {
-                        previous.repo.eq_ignore_ascii_case(&app.repo) && previous.tag != app.tag
+                        previous.id().eq_ignore_ascii_case(app.id()) && previous.tag != app.tag
                     });
                     if self.hidden && updated {
                         let _ = notifications::show(&[], &[app_release_notice(&app)]);
                     }
                     self.state
                         .notified_updates
-                        .remove(&app.repo.to_ascii_lowercase());
+                        .remove(&app.id().to_ascii_lowercase());
                     self.updates
-                        .retain(|(a, _, _)| !a.repo.eq_ignore_ascii_case(&app.repo));
+                        .retain(|(a, _, _)| !a.id().eq_ignore_ascii_case(app.id()));
                     self.state
                         .apps
-                        .retain(|a| !a.repo.eq_ignore_ascii_case(&app.repo));
-                    self.notice = format!("Установлено {} · {}", app.repo, app.tag);
+                        .retain(|a| !a.id().eq_ignore_ascii_case(app.id()));
+                    self.notice = if app.local.is_some() {
+                        format!("Установлено {}", app.name())
+                    } else {
+                        format!("Установлено {} · {}", app.repo, app.tag)
+                    };
+                    let persisted_by_import = app.local.is_some();
                     self.state.apps.push(app);
-                    self.persist();
+                    if !persisted_by_import {
+                        self.persist();
+                    }
                     self.selected = None;
                     self.repo_input.clear();
                     self.page = Page::Library;
@@ -367,12 +397,10 @@ impl Portico {
                         }
                     }
                 }
-                Event::Removed(repo) => {
-                    self.state
-                        .notified_updates
-                        .remove(&repo.to_ascii_lowercase());
-                    self.state.apps.retain(|a| a.repo != repo);
-                    self.updates.retain(|(a, _, _)| a.repo != repo);
+                Event::Removed(id) => {
+                    self.state.notified_updates.remove(&id.to_ascii_lowercase());
+                    self.state.apps.retain(|a| a.id() != id);
+                    self.updates.retain(|(a, _, _)| a.id() != id);
                     self.persist();
                     self.notice = "Приложение удалено.".into();
                 }
@@ -456,13 +484,13 @@ fn app_name(repo: &str) -> &str {
 
 fn app_release_notice(app: &App) -> ReleaseNotice {
     ReleaseNotice {
-        name: app_name(&app.repo).into(),
+        name: app.name().into(),
         version: app.tag.clone(),
     }
 }
 
 impl eframe::App for Portico {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, native_frame: &mut eframe::Frame) {
         self.window_lifecycle(ctx);
         self.process_events();
         if self.exit_requested && !self.busy {
@@ -566,18 +594,35 @@ impl eframe::App for Portico {
                                 let entered=ui.add_sized([width,44.0],egui::TextEdit::singleline(&mut self.repo_input).hint_text("https://github.com/owner/repository")).lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter));
                                 if primary(ui,"Найти релиз",!self.busy) || entered {self.discover();}
                             });
+                            ui.horizontal_wrapped(|ui| {
+                                let available = !self.busy && self.selected_local.is_none();
+                                if ui.add_enabled(available, egui::Button::new("Выбрать EXE или ZIP…")).clicked() {
+                                    self.browse_local(native_frame, false);
+                                }
+                                if ui.add_enabled(available, egui::Button::new("Выбрать папку…")).clicked() {
+                                    self.browse_local(native_frame, true);
+                                }
+                            });
                         });
                         ui.add_space(14.0);
                         ui.add_sized([ui.available_width(), 40.0],egui::TextEdit::singleline(&mut self.query).hint_text("Поиск по библиотеке").margin(egui::Margin::symmetric(14, 8)));
                         let entries=self.state.apps.clone();
                         for app in entries {
-                            if !app.repo.to_lowercase().contains(&self.query.to_lowercase()) {continue}
+                            let query = self.query.to_lowercase();
+                            if !app.repo.to_lowercase().contains(&query) && !app.name().to_lowercase().contains(&query) {continue}
                             frame(surface).show(ui,|ui|{
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui|{
-                                    let initial=app_name(&app.repo).chars().next().unwrap_or('?').to_uppercase().to_string();
+                                    let initial=app.name().chars().next().unwrap_or('?').to_uppercase().to_string();
                                     egui::Frame::new().fill(tonal).corner_radius(18).inner_margin(14).show(ui,|ui|{ui.label(RichText::new(initial).size(24.0).color(accent).strong());});
-                                    ui.vertical(|ui|{ui.label(RichText::new(app_name(&app.repo)).size(19.0).strong());subdued(ui,format!("{}  ·  {}",app.repo,app.tag));});
+                                    ui.vertical(|ui|{
+                                        ui.label(RichText::new(app.name()).size(19.0).strong());
+                                        if app.local.is_some() {
+                                            subdued(ui, format!("Локальный пакет · {}", app.asset));
+                                        } else {
+                                            subdued(ui,format!("{}  ·  {}",app.repo,app.tag));
+                                        }
+                                    });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                                         ui.menu_button("Ещё",|ui|{
                                             if ui.button("Открыть папку").clicked(){if let Err(e)=engine::open_folder(&app){self.notice=e.to_string();}ui.close_menu();}
@@ -586,18 +631,18 @@ impl eframe::App for Portico {
                                         if primary(ui,"Открыть",true){if let Err(e)=engine::launch(&app){self.notice=e.to_string();}}
                                     });
                                 });
-                                ui.horizontal(|ui|{
+                                if app.local.is_none() { ui.horizontal(|ui|{
                                     let mut automatic=app.automatic;
                                     if ui.add_enabled(!self.busy,egui::Checkbox::new(&mut automatic,"Обновлять автоматически")).changed(){
                                         if let Some(a)=self.state.apps.iter_mut().find(|a|a.repo==app.repo){a.automatic=automatic;}self.persist();
                                     }
                                     if self.updates.iter().any(|(a,_,_)|a.repo==app.repo){ui.label(RichText::new("Есть обновление").color(accent));}
-                                });
+                                }); }
                             });
                         }
                         if self.state.apps.is_empty() {
                             ui.add_space(30.0);
-                            ui.vertical_centered(|ui|{ui.label(RichText::new("Библиотека пуста").size(22.0));subdued(ui,"Добавьте репозиторий, чтобы следить за релизами.");});
+                            ui.vertical_centered(|ui|{ui.label(RichText::new("Библиотека пуста").size(22.0));subdued(ui,"Выберите локальный пакет или добавьте репозиторий GitHub.");});
                         }
                     }
                     Page::Updates=>{
@@ -683,6 +728,56 @@ impl eframe::App for Portico {
                 self.selected = None;
             }
         }
+        let mut confirm_local = false;
+        let mut cancel_local = false;
+        let mut local_open = true;
+        if let Some((import, name, executable)) = &mut self.selected_local {
+            egui::Window::new("Установить с компьютера")
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut local_open)
+                .collapsible(false)
+                .default_width(480.0)
+                .show(ctx, |ui| {
+                    subdued(ui, &import.source);
+                    ui.label("Название приложения");
+                    ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    let valid_name = engine::valid_local_name(name.trim());
+                    if !valid_name {
+                        subdued(
+                            ui,
+                            "Введите название до 80 символов, подходящее для ярлыка Windows.",
+                        );
+                    }
+                    ui.label("Файл для запуска");
+                    egui::ScrollArea::vertical()
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            for (index, path) in import.executables.iter().enumerate() {
+                                ui.radio_value(executable, index, path.to_string_lossy());
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        if ui.button("Отмена").clicked() {
+                            cancel_local = true;
+                        }
+                        confirm_local = primary(ui, "Установить", !self.busy && valid_name);
+                    });
+                });
+        }
+        if confirm_local {
+            if let Some((import, name, executable)) = self.selected_local.take() {
+                let mut state = self.state.clone();
+                self.job(move || {
+                    Ok(Event::Installed(engine::install_local(
+                        import, executable, name, &mut state,
+                    )?))
+                });
+            }
+        } else if cancel_local || !local_open {
+            if let Some(selection) = self.selected_local.take() {
+                std::thread::spawn(move || drop(selection));
+            }
+        }
         if let Some(app) = self.confirm_remove.clone() {
             egui::Window::new("Удалить приложение?")
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -691,7 +786,7 @@ impl eframe::App for Portico {
                 .show(ctx, |ui| {
                     ui.label(format!(
                         "Удалить {} и все установленные версии?",
-                        app_name(&app.repo)
+                        app.name()
                     ));
                     subdued(
                         ui,
@@ -705,7 +800,7 @@ impl eframe::App for Portico {
                             self.confirm_remove = None;
                             self.job(move || {
                                 engine::remove(&app)?;
-                                Ok(Event::Removed(app.repo))
+                                Ok(Event::Removed(app.id().to_owned()))
                             });
                         }
                     });
